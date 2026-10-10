@@ -39,7 +39,7 @@ runtime:
   report_to: "none"   # set to "tensorboard" if you want TensorBoard
 
 inference:
-  model_dir: "C:/Users/User/projects/FinSight-RAG/models/sentiment_distilbert_phrasebank"  # where trainer saved the model
+  model_dir: "models/sentiment_distilbert_phrasebank"  # where trainer saved the model
   device: "cpu"                 # cpu only
   batch_size: 16
   return_all_scores: true        # return scores for all labels

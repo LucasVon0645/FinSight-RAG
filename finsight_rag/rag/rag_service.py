@@ -51,7 +51,6 @@ class RAGService:
                  llm: ChatHuggingFace | ChatGoogleGenerativeAI):
 
         
-        
         self.retriever = vector_store_retriever
 
         self.llm = llm

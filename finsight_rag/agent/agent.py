@@ -9,6 +9,7 @@ from finsight_rag.llms.llm_service import get_chat_llm_from_cfg
 from finsight_rag.vector_store.vector_store_wrapper import VectorStoreWrapper
 from finsight_rag.rag.rag_service import RAGService
 from finsight_rag.agent.utils import dedupe_docs, format_sources
+from finsight_rag.agent.prompts.template import PromptTemplate
 from finsight_rag.logging_config import logger, query_preview
 
 MAPPING_ROUTE_MODE_TO_NODE = {
@@ -25,6 +26,12 @@ vector_store_wrapper = VectorStoreWrapper()  # load or create your Chroma vector
 vector_store_retriever = vector_store_wrapper.get_retriever()
 
 rag_service = RAGService(vector_store_retriever, llm)
+router_prompt_template = PromptTemplate("router.yaml")
+general_prompt_template = PromptTemplate("general.yaml")
+clarify_prompt_template = PromptTemplate("clarify.yaml")
+plan_multihop_prompt_template = PromptTemplate("plan_multihop_rag.yaml")
+notes_prompt_template = PromptTemplate("notes.yaml")
+final_multihop_prompt_template = PromptTemplate("final_multihop_rag.yaml")
 
 # --- State ---
 class State(TypedDict, total=False):
@@ -76,30 +83,7 @@ def to_chat_messages(messages: List[dict[str, str]] | None) -> List[BaseMessage]
 def route_node(state: State) -> State:
     q = (state.get("query") or "").strip()
 
-    router_instructions = (
-        "Return ONLY valid JSON. No extra text.\n"
-        'Output format: {{"mode": "<single_hop_rag | multihop_rag | general | clarify>", "reason": "brief explanation"}}\n\n'
-        "You are a router for a financial QA system.\n\n"
-        "Definitions:\n"
-        "- single_hop_rag: one document, one company, one period, simple lookup.\n"
-        "- multihop_rag: multiple documents/periods, comparisons, multiple metrics, trends, or explanations.\n"
-        "- general: conceptual, no documents needed.\n"
-        "- clarify: the query is not clear if is conceptual or document based.\n\n"
-        "Rules (important):\n"
-        "- Resolve references such as 'this company', 'the company', 'they', 'it', and 'that period' using the previous conversation.\n"
-        "- If the previous conversation identifies exactly one company or period, treat the reference as resolved and do not choose clarify.\n"
-        "- A follow-up question inherits the company, period, and subject from the previous conversation unless the user explicitly changes them.\n"
-        "- Choose clarify only when the reference has multiple plausible meanings or cannot be resolved from the conversation.\n"
-        "- Default to single_hop_rag.\n"
-        "- Use multihop_rag ONLY if clearly required.\n"
-        "- Simple questions like 'What was the revenue of Company X?' → single_hop_rag.\n"
-        "- Comparisons, trends, multiple years/companies, or 'why/explain' → multihop_rag.\n\n"
-        "Decision requirements:\n"
-        "- Return a brief reason that cites the evidence from the conversation or query.\n"
-        "- If the query is a follow-up and the previous conversation contains exactly one plausible company, resolve the reference to that company.\n"
-        "- For example, if the conversation mentions Embraer and the user asks 'How many aircraft did this company sell?', choose single_hop_rag, not clarify.\n"
-        "Do NOT answer the question.\n"
-    )
+    router_instructions = str(router_prompt_template)
 
     router_prompt = ChatPromptTemplate.from_messages([
         ("system", router_instructions),
@@ -151,14 +135,10 @@ def route_next(state: State) -> str:
 def general_node(state: State) -> State:
     q = state["query"]
 
-    answer = llm.invoke(
-        "You are a helpful financial assistant.\n"
-        "Answer the user's question using general knowledge only.\n"
-        "Do NOT reference or imply the existence of internal documents.\n"
-        "If helpful, ask a brief follow-up question at the end.\n\n"
-        f"Previous conversation:\n{format_chat_history(state.get('chat_history'))}\n\n"
-        f"Question:\n{q}\n"
-    ).content
+    answer = llm.invoke(str(general_prompt_template).format(
+        chat_history=format_chat_history(state.get("chat_history")),
+        query=q,
+    )).content
 
     return {
         "answer": answer,
@@ -169,16 +149,10 @@ def general_node(state: State) -> State:
 def clarify_node(state: State) -> State:
     q = state["query"]
 
-    clarification = llm.invoke(
-        "You are a financial assistant.\n"
-        "The user's question is ambiguous or incomplete.\n"
-        "For example, missing company name, metric, or time period.\n"
-        "Before asking for clarification, inspect the previous conversation and resolve references such as 'this company', 'the company', 'they', 'it', and 'that period'.\n"
-        "If exactly one company or period is established in the conversation, use it and do not ask the user to repeat it.\n"
-        "Ask ONE short clarification question that would enable document retrieval.\n\n"
-        f"Previous conversation:\n{format_chat_history(state.get('chat_history'))}\n\n"
-        f"User question:\n{q}\n"
-    ).content
+    clarification = llm.invoke(str(clarify_prompt_template).format(
+        chat_history=format_chat_history(state.get("chat_history")),
+        query=q,
+    )).content
 
     return {
         "answer": clarification,
@@ -216,18 +190,12 @@ def plan_multihop_rag_node(state: State) -> State:
     notes = "\n".join(state.get("notes", []))
     previous_subquestions = "\n".join(state.get("subquestions", []))
     plan_dict = llm.with_structured_output(HopPlan, method="json_schema").invoke(
-        "You are planning the next retrieval step for a financial QA system.\n"
-        "Return ONLY valid JSON (no extra text).\n"
-        'Output keys exactly: {"subquestion": string, "done": boolean}\n\n'
-        f"Previous subquestions: {previous_subquestions}\n"
-        f"Previous conversation:\n{format_chat_history(state.get('chat_history'))}\n"
-        f"User query: {state['query']}\n"
-        f"Current notes:\n{notes}\n\n"
-        "Rules:\n"
-        "- Propose ONLY ONE next subquestion.\n"
-        "- Do NOT repeat any previous subquestion (unless you refine it to be more specific).\n"
-        "- Set done=true ONLY if the notes already contain enough evidence to answer ALL parts of the user query.\n"
-        "- If the query involves multiple entities/companies/periods/metrics, ask about ONE missing item at a time.\n"
+        str(plan_multihop_prompt_template).format(
+            previous_subquestions=previous_subquestions,
+            chat_history=format_chat_history(state.get("chat_history")),
+            query=state["query"],
+            notes=notes,
+        )
     )
     plan = HopPlan.model_validate(plan_dict)
     
@@ -264,19 +232,10 @@ def notes_node(state: State) -> State:
 
     hop_sources = format_sources(top_docs)
     subquestion = state["subquestion"]
-    summary = llm.invoke(
-        "Extract factual evidence ONLY from the SOURCES.\n"
-        "STRICT RULES:\n"
-        "- Output ONLY 2-4 bullet points. No intro text.\n"
-        "- Each bullet must be directly supported by the sources.\n"
-        "- Each bullet MUST end with a parenthetical citation that EXACTLY matches a source header, "
-        "e.g. (BTG-Annual-Report-2024.pdf page=64 year=2024).\n"
-        "- DO NOT include apologies, explanations, or any 'missing data' claims.\n"
-        "- If there is no relevant evidence in the sources, output EXACTLY: NONE\n"
-        "- Preserve numbers, currency, and units.\n\n"
-        f"Subquestion: {state['subquestion']}\n\n"
-        f"SOURCES:\n{hop_sources}\n"
-    ).content.strip()
+    summary = llm.invoke(str(notes_prompt_template).format(
+        subquestion=subquestion,
+        sources=hop_sources,
+    )).content.strip()
 
     summary = summary.strip()
     if summary != "NONE" and summary:
@@ -303,14 +262,11 @@ def final_multihop_rag_node(state: State) -> State:
 
     joined_notes = "\n\n".join(notes)
 
-    answer = rag_service.llm.invoke(
-        "You are a financial assistant. Use the accumulated notes to answer the user's question.\n"
-        "Keep citations from the notes in the final answer, e.g., "
-        "(annual_report.pdf page=12 year=2023).\n\n"
-        f"User query: {state['query']}\n"
-        f"Previous conversation:\n{format_chat_history(state.get('chat_history'))}\n"
-        f"Notes:\n{joined_notes}\n"
-    ).content
+    answer = rag_service.llm.invoke(str(final_multihop_prompt_template).format(
+        query=state["query"],
+        chat_history=format_chat_history(state.get("chat_history")),
+        notes=joined_notes,
+    )).content
 
     return {
         **state,
