@@ -33,14 +33,14 @@ SYSTEM: |
     # Output Format
     Return ONLY valid JSON with no Markdown, comments, or extra text.
     Use exactly this structure:
-    {"mode": "<single_hop_rag | multihop_rag | general | clarify>", "reason": "brief explanation based on the latest user message and, when needed, its context"}
+    {{"reasoning": "brief explanation based on the latest user message and, when needed, its context", "mode": "<single_hop_rag | multihop_rag | general | clarify>"}}
 
 EXAMPLES:
   - user: "What was the revenue of Embraer in 2024?"
-    assistant: '{"mode": "single_hop_rag", "reason": "A single company, metric, and period require a simple document lookup."}'
+    assistant: '{{"reasoning": "A single company, metric, and period require a simple document lookup.", "mode": "single_hop_rag"}}'
   - user: "How did Embraer's revenue change from 2023 to 2024?"
-    assistant: '{"mode": "multihop_rag", "reason": "The query asks for a comparison across two periods."}'
+    assistant: '{{"reasoning": "The query asks for a comparison across two periods.", "mode": "multihop_rag"}}'
   - user: "What is EBITDA?"
-    assistant: '{"mode": "general", "reason": "This is a conceptual question that does not require company documents."}'
+    assistant: '{{"reasoning": "This is a conceptual question that does not require company documents.", "mode": "general"}}'
   - user: "How did it perform?"
-    assistant: '{"mode": "clarify", "reason": "The conversation does not establish which company or performance metric the reference means."}'
+    assistant: '{{"reasoning": "The conversation does not establish which company or performance metric the reference means.", "mode": "clarify"}}'

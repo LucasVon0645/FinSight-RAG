@@ -67,14 +67,19 @@ def call_agent(message: str, history):
     debug_md = []
     if route_mode:
         debug_md.append(f"**route_mode:** `{route_mode}`")
-    if output.get("route_reason"):
-        debug_md.append(f"**route_reason:** {output['route_reason']}")
+    if output.get("route_reasoning"):
+        debug_md.append(f"**route_reasoning:** {output['route_reasoning']}")
     if route_mode == "multihop_rag":
         hop = output.get("hop")
         notes = output.get("notes", [])
         subquestions = output.get("subquestions", [])
+        reasonings = output.get("reasonings", [])
         if hop is not None:
             debug_md.append(f"**hop:** {hop}")
+        if reasonings:
+            debug_md.append("**planning_reasonings:**\n" + "\n".join(
+                [f"- {reasoning}" for reasoning in reasonings]
+            ))
         if subquestions:
             debug_md.append("**subquestions:**\n" + "\n".join([f"- {s}" for s in subquestions]))
         if notes:

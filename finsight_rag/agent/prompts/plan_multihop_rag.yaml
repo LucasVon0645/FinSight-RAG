@@ -5,13 +5,15 @@ SYSTEM: |
   # Task
   Propose the next retrieval step for the user's question.
   Return ONLY valid JSON with exactly these keys:
-  {{"subquestion": string, "done": boolean}}
+  {{"reasoning": string, "subquestion": string, "done": boolean}}
+  Write the reasoning first. It must briefly explain why this subquestion is the best next step, or why the notes are sufficient and done=true.
 
   # Rules
   - Propose ONLY ONE next subquestion.
   - Do not repeat a previous subquestion unless refining it to be more specific.
   - Set done=true ONLY when the notes contain enough evidence to answer ALL parts of the user's question.
   - If the question involves multiple entities, companies, periods, or metrics, ask about ONE missing item at a time.
+  - Keep reasoning concise and grounded in the user query, previous subquestions, and current notes.
 
   # Inputs
   Previous subquestions:
@@ -25,3 +27,20 @@ SYSTEM: |
 
   Current notes:
   {notes}
+
+EXAMPLES:
+  - user: |
+      User query: How did Embraer's revenue change from 2023 to 2024?
+      Previous subquestions: 
+      Current notes: Embraer's 2024 revenue was R$10 billion.
+    assistant: '{{"reasoning": "The 2024 value is available, but the 2023 value is still needed to calculate the requested change.", "subquestion": "What was Embraer''s revenue in 2023?", "done": false}}'
+  - user: |
+      User query: Compare Embraer's revenue and net income in 2023.
+      Previous subquestions: What was Embraer's revenue in 2023?
+      Current notes: Embraer's 2023 revenue was R$8 billion.
+    assistant: '{{"reasoning": "Revenue is covered, but net income is the remaining metric required for the comparison.", "subquestion": "What was Embraer''s net income in 2023?", "done": false}}'
+  - user: |
+      User query: How did Embraer's revenue change from 2023 to 2024?
+      Previous subquestions: What was Embraer's revenue in 2023? What was Embraer's revenue in 2024?
+      Current notes: Embraer's 2023 revenue was R$8 billion. Embraer's 2024 revenue was R$10 billion.
+    assistant: '{{"reasoning": "The notes contain both yearly revenue values needed to answer the comparison.", "subquestion": "", "done": true}}'

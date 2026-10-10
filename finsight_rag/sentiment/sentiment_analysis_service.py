@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
 from pathlib import Path
 
+from finsight_rag.utils import resolve_project_path
+
 import torch
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
@@ -26,7 +28,6 @@ class SentimentAnalysisService:
 
     def __init__(self, cfg: Dict[str, Any]):
         self.cfg = cfg
-
         model_dir = (
             cfg.get("inference", {}).get("model_dir")
             or cfg.get("training", {}).get("output_dir")
@@ -34,7 +35,7 @@ class SentimentAnalysisService:
         if not model_dir:
             raise ValueError("Could not determine model_dir from config (inference.model_dir or training.output_dir).")
 
-        self.model_dir = Path(model_dir)
+        self.model_dir =  Path(resolve_project_path(model_dir))
         if not self.model_dir.exists():
             raise FileNotFoundError(f"Model directory not found: {self.model_dir}")
 

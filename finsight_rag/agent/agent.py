@@ -1,5 +1,4 @@
-from typing import Literal, TypedDict, List
-from pydantic import BaseModel
+from typing import TypedDict, List
 from langgraph.graph import StateGraph, END
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, BaseMessage
@@ -10,6 +9,7 @@ from finsight_rag.vector_store.vector_store_wrapper import VectorStoreWrapper
 from finsight_rag.rag.rag_service import RAGService
 from finsight_rag.agent.utils import dedupe_docs, format_sources
 from finsight_rag.agent.prompts.template import PromptTemplate
+from finsight_rag.agent.models.workflow import HopPlan, RouteDecision, RouteModeType
 from finsight_rag.logging_config import logger, query_preview
 
 MAPPING_ROUTE_MODE_TO_NODE = {
@@ -18,8 +18,6 @@ MAPPING_ROUTE_MODE_TO_NODE = {
     "general": "general",
     "clarify": "clarify",
 }
-
-RouteModeType = Literal["single_hop_rag", "multihop_rag", "general", "clarify"]
 
 llm = get_chat_llm_from_cfg()
 vector_store_wrapper = VectorStoreWrapper()  # load or create your Chroma vector store here
@@ -40,21 +38,19 @@ class State(TypedDict, total=False):
     done: bool  # whether finished retrieving/answering
     route_mode: RouteModeType
     route_reason: str
+    route_reasoning: str  # router's decision rationale
     # multi-hop
     hop: int
     max_hops: int
     subquestion: str  # current subquestion to retrieve on
+    reasoning: str  # why the next hop is needed or why planning is complete
+    reasonings: List[str]  # rationale for each multi-hop planning decision
     notes: List[str]  # accumulated notes
     subquestions: List[str] # all subquestions asked
     answer: str
     sources: str
     last_docs: List[Document]
     notes_src_docs: List[Document]
-
-
-class RouteDecision(BaseModel):
-    mode: RouteModeType
-    reason: str
 
 
 def format_chat_history(chat_history: List[BaseMessage] | None) -> str:
@@ -102,13 +98,14 @@ def route_node(state: State) -> State:
     logger.info(
         "route_node decision mode={} reason={} query={}",
         decision.mode,
-        decision.reason,
+        decision.reasoning,
         query_preview(q),
     )
 
     out: State = {
         "route_mode": decision.mode,
-        "route_reason": decision.reason,
+        "route_reason": decision.reasoning,
+        "route_reasoning": decision.reasoning,
     }
 
     # Robust default init for multihop to prevent state leakage if state dict is reused.
@@ -117,6 +114,8 @@ def route_node(state: State) -> State:
             {
                 "hop": 0,
                 "max_hops": state.get("max_hops", 3),
+                "reasoning": "",
+                "reasonings": [],
                 "notes": [],
                 "notes_src_docs": [],
                 "last_docs": [],
@@ -175,11 +174,6 @@ def single_hop_rag_node(state: State) -> State:
 
 
 # --- Plan next hop ---
-class HopPlan(BaseModel):
-    subquestion: str
-    done: bool = False
-
-
 def plan_multihop_rag_node(state: State) -> State:
     hop = state.get("hop", 0)
     max_hops = state.get("max_hops", 3)
@@ -198,14 +192,35 @@ def plan_multihop_rag_node(state: State) -> State:
         )
     )
     plan = HopPlan.model_validate(plan_dict)
-    
+
     if hop == 0:
         plan.done = False  # always do at least one hop
+
+    logger.info(
+        "multihop plan hop={} done={} subquestion={} reasoning={} query={}",
+        hop,
+        plan.done,
+        query_preview(plan.subquestion),
+        query_preview(plan.reasoning),
+        query_preview(state["query"]),
+    )
+
+    reasonings = state.get("reasonings", [])
+    reasonings.append(plan.reasoning)
     
     if plan.done:
-        return {"done": True}
+        return {
+            "done": True,
+            "reasoning": plan.reasoning,
+            "reasonings": reasonings,
+        }
     
-    return {"subquestion": plan.subquestion, "hop": hop + 1}
+    return {
+        "subquestion": plan.subquestion,
+        "reasoning": plan.reasoning,
+        "reasonings": reasonings,
+        "hop": hop + 1,
+    }
 
 
 # --- Retrieve evidence using your existing retriever ---
