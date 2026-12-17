@@ -1,7 +1,7 @@
 import os
-import sqlite3
+import aiosqlite
 from pathlib import Path
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from finsight_rag.utils import resolve_project_path
 
@@ -23,29 +23,28 @@ def resolve_checkpoint_db_path(db_path: str | Path | None = None) -> Path:
     return DEFAULT_CHECKPOINT_DB_PATH
 
 
-def create_sqlite_checkpointer(db_path: str | Path | None = None) -> SqliteSaver:
+
+async def create_sqlite_checkpointer(db_path: str | Path | None = None) -> AsyncSqliteSaver:
     """
     Create and return a SQLite checkpointer ready to compile a StateGraph.
 
     How it works:
     1. Ensures the parent directory for the .sqlite file exists.
-    2. Opens a SQLite connection with check_same_thread=False because LangGraph
-       and web servers (such as Gradio or FastAPI) may access the same instance
-       across different worker threads.
+    2. Opens a SQLite connection asynchronously using aiosqlite.
     3. Returns a SqliteSaver that persists state snapshots per `thread_id`.
     """
     resolved_path = resolve_checkpoint_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(str(resolved_path), check_same_thread=False)
-    return SqliteSaver(conn)
+    conn = await aiosqlite.connect(str(resolved_path))
+    return AsyncSqliteSaver(conn)
 
 
-def close_checkpointer(checkpointer: SqliteSaver | None) -> None:
+async def close_checkpointer(checkpointer: AsyncSqliteSaver | None) -> None:
     """Safely close the underlying SQLite connection on application shutdown."""
     if checkpointer is None:
         return
 
     conn = getattr(checkpointer, "conn", None)
     if conn is not None:
-        conn.close()
+        await conn.close()

@@ -1,12 +1,14 @@
-from typing import List, Any
+from typing import List
 from datetime import datetime
+from contextlib import asynccontextmanager
+import asyncio
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langgraph.graph import END, StateGraph
 from langgraph.types import Overwrite
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from finsight_rag.agent.checkpointer import close_checkpointer, create_sqlite_checkpointer
 from finsight_rag.agent.models.workflow import HopPlan, RouteDecision
 from finsight_rag.agent.models.state import State
 from finsight_rag.agent.prompts.template import PromptTemplate
@@ -288,6 +290,36 @@ def final_multihop_rag_node(state: State) -> State:
         "messages": [AIMessage(content=answer)]
     }
 
+async def _run_single_tool(tool_call: dict, query: str, step: int) -> ToolMessage:
+    tool_name = tool_call["name"]
+    arguments = tool_call.get("args", {})
+    tool_call_id = tool_call["id"]
+
+    logger.info(
+        "mcp_tools_node step={} tool_call={} arguments={} query={} id={}",
+        step,
+        tool_name,
+        arguments,
+        query_preview(query),
+        tool_call_id,
+    )
+
+    tool_result = await mcp_client.call_tool(tool_name, arguments)
+
+    logger.info(
+        "mcp_tools_node step={} tool_call={} result={} query={} id={}",
+        step,
+        tool_name,
+        tool_result,
+        query_preview(query),
+        tool_call_id,
+    )
+
+    return ToolMessage(
+        content=tool_result,
+        tool_call_id=tool_call_id,
+    )
+
 async def mcp_tools_node(state: State) -> State:
     q = (state.get("query") or "").strip()
     recent_history = format_chat_history(get_recent_history(state, max_messages=6))
@@ -323,35 +355,15 @@ async def mcp_tools_node(state: State) -> State:
             break
         
         for tool_call in response.tool_calls:
-            tool_name = tool_call["name"]
-            arguments = tool_call.get("args", {})
-            tool_call_id = tool_call["id"]
-            used_tools.add(tool_name)
-            
-            logger.info(
-                "mcp_tools_node step={} tool_call={} arguments={} query={} id={}",
-                step,
-                tool_name,
-                arguments,
-                query_preview(q),
-                tool_call_id
-            )
-            
-            tool_result = await mcp_client.call_tool(tool_name, arguments)
-            
-            logger.info(
-                "mcp_tools_node step={} tool_call={} result={} query={} id={}",
-                step,
-                tool_name,
-                tool_result,
-                query_preview(q),
-                tool_call_id
-            )
+            used_tools.add(tool_call["name"])
 
-            messages.append(ToolMessage(
-                content=tool_result,
-                tool_call_id=tool_call["id"]
-            ))
+        tool_messages = await asyncio.gather(
+            *[
+                _run_single_tool(tool_call, q, step)
+                for tool_call in response.tool_calls
+            ]
+        )
+        messages.extend(tool_messages)
     
     if final_answer == "" and step == max_steps:
         final_answer = "I have reached the maximum number of steps and could not find a conclusive answer. Please refine your query or ask a more specific question."
@@ -397,28 +409,35 @@ g.add_edge("general", END)
 g.add_edge("clarify", END)
 g.add_edge("mcp_tools", END)
 
-# Compile graph with persistent SQLite checkpointer.
-checkpointer = create_sqlite_checkpointer()
-app = g.compile(checkpointer=checkpointer)
 
+@asynccontextmanager
+async def create_agent_app(db_path: str | None = None):
+    resolved_path = resolve_checkpoint_db_path(db_path)
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-def invoke_agent(query: str, thread_id: str) -> State:
+    # Opens a SQLite connection asynchronously using aiosqlite and yields the compiled graph with the checkpointer.
+    async with AsyncSqliteSaver.from_conn_string(str(resolved_path)) as checkpointer:
+        app = g.compile(checkpointer=checkpointer)
+        yield app, checkpointer
+
+async def invoke_agent(app, checkpointer: AsyncSqliteSaver, query: str, thread_id: str) -> State:
     """Invoke the compiled graph for a specific conversation `thread_id`."""
-    config = {"configurable": {"thread_id": thread_id}}
-    payload: State = {
-        "query": query,
-        "messages": [HumanMessage(content=query)],
-    }
-    return app.invoke(payload, config=config)
+    try:
+        config = {"configurable": {"thread_id": thread_id}}
+        payload: State = {
+            "query": query,
+            "messages": [HumanMessage(content=query)],
+        }
+        return await app.ainvoke(payload, config=config)
+    except Exception as e:
+        print(f"Error occurred while invoking agent: {e}")
+        raise
 
-def shutdown_agent() -> None:
-    """Close underlying checkpointer resources when shutting down."""
-    close_checkpointer(checkpointer)
-
-
-def list_recent_threads(limit: int = 5) -> list[dict[str, str]]:
+async def list_recent_threads(
+    checkpointer: AsyncSqliteSaver, app, limit: int = 5
+) -> list[dict[str, str]]:
     """Return the most recent conversation threads with a readable label."""
-    rows = checkpointer.conn.execute(
+    async with checkpointer.conn.execute(
         """
         SELECT thread_id, MAX(checkpoint_id) AS last_checkpoint_id
         FROM checkpoints
@@ -427,11 +446,12 @@ def list_recent_threads(limit: int = 5) -> list[dict[str, str]]:
         LIMIT ?
         """,
         (limit,),
-    ).fetchall()
+    ) as cursor:
+        rows = await cursor.fetchall()
 
     threads: list[dict[str, str]] = []
     for thread_id, last_cp_id in rows:
-        state_snap = app.get_state({"configurable": {"thread_id": thread_id}})
+        state_snap = await app.aget_state({"configurable": {"thread_id": thread_id}})
         values = state_snap.values if state_snap else {}
         msgs = values.get("messages") or []
 
@@ -439,9 +459,13 @@ def list_recent_threads(limit: int = 5) -> list[dict[str, str]]:
             (extract_text_content(m.content) for m in msgs if isinstance(m, HumanMessage)),
             "",
         )
-        preview = (first_user_msg[:45] + "…") if len(first_user_msg) > 45 else (first_user_msg or "Empty chat")
+        preview = (
+            (first_user_msg[:45] + "…")
+            if len(first_user_msg) > 45
+            else (first_user_msg or "Empty chat")
+        )
 
-        tup = checkpointer.get_tuple(
+        tup = await checkpointer.aget_tuple(
             {"configurable": {"thread_id": thread_id, "checkpoint_id": last_cp_id}}
         )
         ts_str = tup.checkpoint.get("ts") if tup and tup.checkpoint else None
@@ -460,8 +484,7 @@ def list_recent_threads(limit: int = 5) -> list[dict[str, str]]:
 
     return threads
 
-
-def load_thread_state(thread_id: str) -> dict:
+async def load_thread_state(thread_id: str, app) -> dict:
     """Load persisted state values for an existing thread_id."""
-    state_snap = app.get_state({"configurable": {"thread_id": thread_id}})
+    state_snap = await app.aget_state({"configurable": {"thread_id": thread_id}})
     return state_snap.values if state_snap and state_snap.values else {}
