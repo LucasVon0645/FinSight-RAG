@@ -1,24 +1,25 @@
+from html import escape
 import os
 import shutil
 import uuid
-from html import escape
+
 import gradio as gr
-from langchain_core.messages import AIMessage, HumanMessage
+import httpx
 
 from finsight_rag.logging_config import configure_logging, logger
-from finsight_rag.agent.utils import extract_text_content
+from finsight_rag.utils import get_local_pdfs_dir, get_pdf_path, list_local_pdfs
 
 configure_logging()
 
-import finsight_rag.agent.agent as agent
-from finsight_rag.utils import get_local_pdfs_dir, list_local_pdfs, get_pdf_path
-
-vector_store_wrapper = agent.vector_store_wrapper
+API_BASE_URL = os.getenv("FINSIGHT_API_URL", "http://127.0.0.1:8000")
 PDF_DIR = get_local_pdfs_dir()
+
+CHAT_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+READ_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
 
 
 def render_assistant_message(answer: str, sources: str = "") -> str:
-    """Render an answer with its sources in a per-message disclosure."""
+    """Render an assistant answer with optional collapsible sources."""
     answer_html = escape(answer or "").replace("\n", "<br>")
     if not sources:
         return answer_html
@@ -27,99 +28,148 @@ def render_assistant_message(answer: str, sources: str = "") -> str:
     return (
         f'<div class="finsight-answer">{answer_html}</div>'
         '<details class="finsight-sources">'
-        '<summary>Sources</summary>'
+        "<summary>Sources</summary>"
         f'<div class="finsight-source-content">{sources_html}</div>'
         "</details>"
     )
 
 
-def _build_thread_choices() -> tuple[list[tuple[str, str]], str | None]:
-    """Build (label, thread_id) choices for the recent chats dropdown."""
-    recent = agent.list_recent_threads(limit=5)
-    choices = [(item["label"], item["thread_id"]) for item in recent]
-    default_val = choices[0][1] if choices else None
-    return choices, default_val
+def format_debug_markdown(chat_id: str, debug: dict | None) -> str:
+    """Format debug metadata returned by the API for the sidebar."""
+    lines: list[str] = []
+    if chat_id:
+        lines.append(f"**chat_id:** `{chat_id}`")
+
+    meta = debug or {}
+    route_mode = meta.get("route_mode")
+    if route_mode:
+        lines.append(f"**route_mode:** `{route_mode}`")
+    if meta.get("route_reasoning"):
+        lines.append(f"**route_reasoning:** {meta['route_reasoning']}")
+
+    if route_mode == "multihop_rag":
+        hop = meta.get("hop")
+        notes = meta.get("notes", [])
+        subquestions = meta.get("subquestions", [])
+        reasonings = meta.get("reasonings", [])
+        if hop is not None:
+            lines.append(f"**hop:** {hop}")
+        if reasonings:
+            lines.append("**planning_reasonings:**\n" + "\n".join(f"- {r}" for r in reasonings))
+        if subquestions:
+            lines.append("**subquestions:**\n" + "\n".join(f"- {s}" for s in subquestions))
+        if notes:
+            lines.append("**notes:**\n" + "\n".join(f"{n}" for n in notes))
+
+    return "\n\n".join(lines) if lines else "—"
 
 
-def load_selected_chat(selected_thread_id: str | None, current_thread_id: str):
-    """Load a persisted conversation into the chatbot so the user can resume it."""
-    if not selected_thread_id:
-        return gr.update(), "—", current_thread_id
+async def _build_chat_choices(limit: int = 5) -> tuple[list[tuple[str, str]], str | None]:
+    """Fetch recent (label, chat_id) choices from GET /chats."""
+    try:
+        async with httpx.AsyncClient(base_url=API_BASE_URL, timeout=READ_TIMEOUT) as client:
+            resp = await client.get("/chats", params={"limit": limit})
+            resp.raise_for_status()
+            payload = resp.json()
+    except httpx.HTTPError as exc:
+        logger.warning("Failed to fetch chat list from API: {}", exc)
+        return [], None
 
-    values = agent.load_thread_state(selected_thread_id)
-    msgs = values.get("messages") or []
+    chats = payload.get("chats", [])
+    choices = [(item["label"], item["chat_id"]) for item in chats]
+    default_id = payload.get("default_chat_id") or (choices[0][1] if choices else None)
+    return choices, default_id
+
+
+async def init_ui_state():
+    """Populate the recent chats dropdown once the UI session loads."""
+    choices, default_id = await _build_chat_choices(limit=5)
+    return gr.Dropdown(choices=choices, value=default_id)
+
+
+async def load_selected_chat(selected_chat_id: str | None, current_chat_id: str):
+    """Load persisted messages for a chat_id via GET /chats/{chat_id}/messages."""
+    if not selected_chat_id:
+        return gr.update(), "—", current_chat_id
+
+    try:
+        async with httpx.AsyncClient(base_url=API_BASE_URL, timeout=READ_TIMEOUT) as client:
+            resp = await client.get(f"/chats/{selected_chat_id}/messages")
+            if resp.status_code == 404:
+                return [], f"**chat_id:** `{selected_chat_id}`\n\nEmpty conversation.", selected_chat_id
+            resp.raise_for_status()
+            payload = resp.json()
+    except httpx.HTTPError as exc:
+        logger.error("Failed to load messages for chat_id={}: {}", selected_chat_id, exc)
+        return gr.update(), f"**chat_id:** `{selected_chat_id}`\n\nFailed to load messages.", current_chat_id
 
     ui_history = []
-    for m in msgs:
-        text = extract_text_content(m.content)
-        if not text:
+    for msg in payload.get("messages", []):
+        role = msg.get("role")
+        content = msg.get("content") or ""
+        if not content:
             continue
-        if isinstance(m, HumanMessage):
-            ui_history.append({"role": "user", "content": text})
-        elif isinstance(m, AIMessage):
-            ui_history.append({"role": "assistant", "content": render_assistant_message(text)})
+        if role == "user":
+            ui_history.append({"role": "user", "content": content})
+        elif role == "assistant":
+            ui_history.append({"role": "assistant", "content": render_assistant_message(content)})
 
-    debug_text = f"**thread_id:** `{selected_thread_id}`\n\nResumed persisted conversation."
-    return ui_history, debug_text, selected_thread_id
+    debug_text = f"**chat_id:** `{selected_chat_id}`\n\nResumed persisted conversation."
+    return ui_history, debug_text, selected_chat_id
 
 
-def call_agent(message: str, history, thread_id: str):
-    """Call the RAG agent using persistent thread state."""
+async def call_agent_api(message: str, history: list[dict] | None, chat_id: str):
+    """Send a user turn to POST /chat and update the UI state."""
     history = history or []
     clean_message = (message or "").strip()
     if not clean_message:
-        return "", history, "—", thread_id, gr.update()
+        return "", history, "—", chat_id, gr.update()
 
-    logger.info("UI request started thread_id={} question={}", thread_id, clean_message[:120])
+    logger.info("UI request started chat_id={} question={}", chat_id, clean_message[:120])
 
-    output = agent.invoke_agent(query=clean_message, thread_id=thread_id)
-    answer = output.get("answer", "")
-    sources = output.get("sources", "")
-    route_mode = output.get("route_mode")
-
-    debug_md = []
-    if thread_id:
-        debug_md.append(f"**thread_id:** `{thread_id}`")
-    if route_mode:
-        debug_md.append(f"**route_mode:** `{route_mode}`")
-    if output.get("route_reasoning"):
-        debug_md.append(f"**route_reasoning:** {output['route_reasoning']}")
-    if route_mode == "multihop_rag":
-        hop = output.get("hop")
-        notes = output.get("notes", [])
-        subquestions = output.get("subquestions", [])
-        reasonings = output.get("reasonings", [])
-        if hop is not None:
-            debug_md.append(f"**hop:** {hop}")
-        if reasonings:
-            debug_md.append(
-                "**planning_reasonings:**\n"
-                + "\n".join([f"- {reasoning}" for reasoning in reasonings])
+    try:
+        async with httpx.AsyncClient(base_url=API_BASE_URL, timeout=CHAT_TIMEOUT) as client:
+            resp = await client.post(
+                "/chat",
+                json={"query": clean_message, "chat_id": chat_id},
             )
-        if subquestions:
-            debug_md.append("**subquestions:**\n" + "\n".join([f"- {s}" for s in subquestions]))
-        if notes:
-            debug_md.append("**notes:**\n" + "\n".join([f"{s}" for s in notes]))
-    debug_text = "\n\n".join(debug_md) if debug_md else "—"
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as exc:
+        logger.error("Chat API request failed chat_id={}: {}", chat_id, exc)
+        error_history = history + [
+            {"role": "user", "content": clean_message},
+            {"role": "assistant", "content": escape(f"Request failed: {exc}")},
+        ]
+        return "", error_history, f"**chat_id:** `{chat_id}`\n\nAPI error.", chat_id, gr.update()
 
-    history = history + [
+    answer = data.get("answer", "")
+    sources = data.get("sources", "")
+    debug_data = data.get("debug") or {}
+    debug_text = format_debug_markdown(chat_id, debug_data)
+
+    updated_history = history + [
         {"role": "user", "content": clean_message},
         {"role": "assistant", "content": render_assistant_message(answer, sources)},
     ]
 
-    choices, _ = _build_thread_choices()
-    updated_dropdown = gr.Dropdown(choices=choices, value=thread_id)
+    choices, _ = await _build_chat_choices(limit=5)
+    updated_dropdown = gr.Dropdown(choices=choices, value=chat_id)
 
-    logger.info("UI request completed thread_id={} route_mode={}", thread_id, route_mode or "unknown")
-    return "", history, debug_text, thread_id, updated_dropdown
+    logger.info(
+        "UI request completed chat_id={} route_mode={}",
+        chat_id,
+        debug_data.get("route_mode", "unknown"),
+    )
+    return "", updated_history, debug_text, chat_id, updated_dropdown
 
 
-def reset_conversation():
-    """Start a new conversation thread while keeping previous checkpoints intact."""
-    new_thread_id = str(uuid.uuid4())
-    choices, _ = _build_thread_choices()
+async def reset_conversation():
+    """Start a new chat session while keeping previous checkpoints intact."""
+    new_chat_id = str(uuid.uuid4())
+    choices, _ = await _build_chat_choices(limit=5)
     updated_dropdown = gr.Dropdown(choices=choices, value=None)
-    return [], "—", new_thread_id, updated_dropdown
+    return [], "—", new_chat_id, updated_dropdown
 
 
 def refresh_pdf_list(dropdown_value=None):
@@ -133,37 +183,28 @@ def refresh_pdf_list(dropdown_value=None):
 
 
 def ingest_pdf(uploaded_pdf_path: str):
-    """Copy uploaded PDF to PDF_DIR and index it into the vector store."""
+    """Copy an uploaded PDF into PDF_DIR and report ingestion status."""
     if not uploaded_pdf_path:
-        return (
-            gr.Markdown(value="❌ No file received."),
-            refresh_pdf_list(),
-        )
+        return gr.Markdown(value="No file received."), refresh_pdf_list()
 
     filename = os.path.basename(uploaded_pdf_path)
     dest_path = os.path.join(PDF_DIR, filename)
-
     shutil.copy2(uploaded_pdf_path, dest_path)
-    status = vector_store_wrapper.add_document_from_filepath(dest_path)
-    status = "✅ PDF saved to local folder!\n\n" + status
 
-    return (
-        gr.Markdown(value=status),
-        refresh_pdf_list(dropdown_value=filename),
-    )
+    # Defer vector-store indexing to a dedicated API endpoint when available.
+    status = f"PDF saved to local folder: `{filename}`"
+    return gr.Markdown(value=status), refresh_pdf_list(dropdown_value=filename)
 
 
-initial_choices, initial_selected = _build_thread_choices()
-
-with gr.Blocks(title="Finsight RAG Chat") as demo:
-    gr.Markdown("# Finsight RAG Chat")
-    thread_state = gr.State(lambda: str(uuid.uuid4()))
+with gr.Blocks(title="FinSight RAG Chat") as finsight_app:
+    gr.Markdown("# FinSight RAG Chat")
+    chat_state = gr.State(lambda: str(uuid.uuid4()))
 
     with gr.Row():
-        recent_threads_dd = gr.Dropdown(
+        recent_chats_dd = gr.Dropdown(
             label="Recent chats (last 5)",
-            choices=initial_choices,
-            value=initial_selected,
+            choices=[],
+            value=None,
             scale=4,
         )
         load_chat_btn = gr.Button("Load Chat", scale=1)
@@ -179,11 +220,11 @@ with gr.Blocks(title="Finsight RAG Chat") as demo:
             with gr.Accordion("PDF Management", open=False):
                 gr.Markdown("### PDF Manager")
                 pdf_upload = gr.File(
-                    label="Upload a PDF (it will be saved locally + indexed)",
+                    label="Upload a PDF (saved locally)",
                     file_types=[".pdf"],
                     type="filepath",
                 )
-                ingest_btn = gr.Button("Add PDF to Vector DB", variant="primary")
+                ingest_btn = gr.Button("Save PDF Locally", variant="primary")
                 ingest_status = gr.Markdown("—")
 
             with gr.Accordion("Local PDFs", open=False):
@@ -204,27 +245,33 @@ with gr.Blocks(title="Finsight RAG Chat") as demo:
     send = gr.Button("Send", variant="primary")
     clear = gr.Button("Clear")
 
+    finsight_app.load(
+        init_ui_state,
+        inputs=None,
+        outputs=[recent_chats_dd],
+    )
+
     load_chat_btn.click(
         load_selected_chat,
-        inputs=[recent_threads_dd, thread_state],
-        outputs=[chatbot, debug_box, thread_state],
+        inputs=[recent_chats_dd, chat_state],
+        outputs=[chatbot, debug_box, chat_state],
     )
 
     send.click(
-        call_agent,
-        inputs=[msg, chatbot, thread_state],
-        outputs=[msg, chatbot, debug_box, thread_state, recent_threads_dd],
+        call_agent_api,
+        inputs=[msg, chatbot, chat_state],
+        outputs=[msg, chatbot, debug_box, chat_state, recent_chats_dd],
     )
     msg.submit(
-        call_agent,
-        inputs=[msg, chatbot, thread_state],
-        outputs=[msg, chatbot, debug_box, thread_state, recent_threads_dd],
+        call_agent_api,
+        inputs=[msg, chatbot, chat_state],
+        outputs=[msg, chatbot, debug_box, chat_state, recent_chats_dd],
     )
 
     clear.click(
         reset_conversation,
         inputs=None,
-        outputs=[chatbot, debug_box, thread_state, recent_threads_dd],
+        outputs=[chatbot, debug_box, chat_state, recent_chats_dd],
     )
 
     ingest_btn.click(
@@ -245,8 +292,6 @@ with gr.Blocks(title="Finsight RAG Chat") as demo:
         outputs=[pdf_file_out],
     )
 
+
 if __name__ == "__main__":
-    try:
-        demo.launch(share=False)
-    finally:
-        agent.shutdown_agent()
+    finsight_app.launch(share=False)
