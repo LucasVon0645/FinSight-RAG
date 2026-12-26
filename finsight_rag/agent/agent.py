@@ -1,3 +1,4 @@
+import os
 from typing import List
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from finsight_rag.agent.models.workflow import HopPlan, RouteDecision
 from finsight_rag.agent.models.state import State
 from finsight_rag.agent.prompts.template import PromptTemplate
 from finsight_rag.agent.utils import dedupe_docs, format_sources, get_langchain_tools
+from finsight_rag.agent.checkpointer import resolve_checkpoint_db_path
 from finsight_rag.llms.llm_service import get_chat_llm_from_cfg
 from finsight_rag.logging_config import logger, query_preview
 from finsight_rag.rag.rag_service import RAGService
@@ -35,7 +37,7 @@ vector_store_retriever = vector_store_wrapper.get_retriever()
 
 rag_service = RAGService(vector_store_retriever, llm)
 
-mcp_client = FinSightMCPClient()
+mcp_client = FinSightMCPClient(os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001"))
 
 router_prompt_template = PromptTemplate("router.yaml")
 general_prompt_template = PromptTemplate("general.yaml")
@@ -81,6 +83,10 @@ def get_recent_history(state: State, max_messages: int = 6) -> List[BaseMessage]
     return prior[-max_messages:]
 
 def route_node(state: State) -> State:
+    """
+    Main routing node that decides which sub-node to invoke based on the current query and recent conversation history.
+    """
+    
     q = (state.get("query") or "").strip()
     recent_history = get_recent_history(state, max_messages=6)
 
@@ -127,11 +133,13 @@ def route_node(state: State) -> State:
 
 
 def route_next(state: State) -> str:
+    """Determine the next node to invoke based on the routing decision."""
     route_mode = state.get("route_mode")
     return MAPPING_ROUTE_MODE_TO_NODE[route_mode]
 
 
 def general_node(state: State) -> State:
+    """Handle general queries without retrieval or multi-hop reasoning."""
     q = state["query"]
     recent_history = get_recent_history(state, max_messages=6)
     answer = llm.invoke(
@@ -149,6 +157,7 @@ def general_node(state: State) -> State:
 
 
 def clarify_node(state: State) -> State:
+    """Handle queries that require clarification before proceeding."""
     q = state["query"]
     recent_history = get_recent_history(state, max_messages=6)
     clarification = llm.invoke(
@@ -166,6 +175,7 @@ def clarify_node(state: State) -> State:
 
 
 def single_hop_rag_node(state: State) -> State:
+    """Handle single-hop RAG queries that require retrieval and reasoning."""
     recent_history = get_recent_history(state, max_messages=6)
     answer, sources_str = rag_service.answer(
         question=state["query"],
@@ -321,6 +331,7 @@ async def _run_single_tool(tool_call: dict, query: str, step: int) -> ToolMessag
     )
 
 async def mcp_tools_node(state: State) -> State:
+    """Handle queries that require the use of MCP tools for information retrieval and analysis."""
     q = (state.get("query") or "").strip()
     recent_history = format_chat_history(get_recent_history(state, max_messages=6))
     available_tools = await get_langchain_tools(mcp_client)
@@ -412,6 +423,7 @@ g.add_edge("mcp_tools", END)
 
 @asynccontextmanager
 async def create_agent_app(db_path: str | None = None):
+    """Create and yield a compiled StateGraph with a SQLite checkpointer."""
     resolved_path = resolve_checkpoint_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -420,7 +432,7 @@ async def create_agent_app(db_path: str | None = None):
         app = g.compile(checkpointer=checkpointer)
         yield app, checkpointer
 
-async def invoke_agent(app, checkpointer: AsyncSqliteSaver, query: str, thread_id: str) -> State:
+async def invoke_agent(app, query: str, thread_id: str) -> State:
     """Invoke the compiled graph for a specific conversation `thread_id`."""
     try:
         config = {"configurable": {"thread_id": thread_id}}
