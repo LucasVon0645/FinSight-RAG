@@ -197,11 +197,25 @@ poetry install
 
 ## ▶️ Running the Application
 
+Run the Gradio UI with:
+
 ```bash
 poetry run python -m finsight_rag.app
 ```
 
 Access the UI at `http://localhost:7860`.
+
+Run the FastAPI backend service with:
+
+```bash
+poetry run uvicorn finsight_rag.api.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Run the MCP server with:
+
+```bash
+poetry run python -m finsight_rag.mcp.server
+```
 
 ---
 
