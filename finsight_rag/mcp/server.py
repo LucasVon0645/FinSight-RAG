@@ -1,7 +1,9 @@
 import json
+import argparse
 from importlib import resources as impresources
 from pathlib import Path
-from typing import Any
+from typing import Any, Annotated
+from pydantic import Field
 from mcp.server.mcpserver import MCPServer
 
 from finsight_rag import config
@@ -36,7 +38,27 @@ def _score_sentiment_batch(texts: list[str]) -> list[dict[str, Any]]:
 
 
 @mcp.tool()
-def get_company_financials(ticker: str, period: str | None = None) -> dict[str, Any]:
+def list_available_tickers() -> dict[str, str]:
+    """List all available stock ticker symbols available in the knowledge base. A dictionary of tickers and company names is returned. Use this tool to discover valid tickers."""
+    data = _load_data()
+
+    tickers = {ticker: info["name"] for ticker, info in data["companies"].items()}
+
+    return tickers
+
+
+@mcp.tool()
+def get_company_financials(ticker: Annotated[
+        str,
+        Field(description="Stock ticker symbol, such as 'AAPL' or 'PETR4'."),
+    ],
+    period: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description="Optional reporting period in 'YYYY-QN' format (e.g., '2025-Q1').",
+        ),
+    ] = None,) -> dict[str, Any]:
     """Fetch simulated financial metrics for a company ticker and optional period (e.g., '2025-Q1')."""
     data = _load_data()
     company = data["companies"].get(ticker.upper())
@@ -54,7 +76,13 @@ def get_company_financials(ticker: str, period: str | None = None) -> dict[str, 
 
 
 @mcp.tool()
-def compare_companies(tickers: list[str], period: str = "2025-Q1") -> dict[str, Any]:
+def compare_companies(tickers: Annotated[
+        list[str],
+        Field(description="List of stock ticker symbols to compare, such as ['AAPL', 'GOOGL', 'MSFT']."),
+    ], period: Annotated[
+        str,
+        Field(description="Reporting period in 'YYYY-QN' format (e.g., '2025-Q1')."),
+    ] = "2025-Q1") -> dict[str, Any]:
     """Compare simulated financial metrics across multiple company tickers for a given period."""
     data = _load_data()
     comparison = []
@@ -74,7 +102,19 @@ def compare_companies(tickers: list[str], period: str = "2025-Q1") -> dict[str, 
 
 
 @mcp.tool()
-def batch_sentiment_analysis(ticker: str | None = None, texts: list[str] | None = None) -> dict[str, Any]:
+def batch_sentiment_analysis(ticker: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description="Stock ticker symbol for sentiment analysis, such as 'AAPL' or 'PETR4'.",
+        ),
+    ], texts: Annotated[
+        list[str] | None,
+        Field(
+            default=None,
+            description="List of custom texts for sentiment analysis.",
+        ),
+    ] = None) -> dict[str, Any]:
     """Run batch financial sentiment analysis on company excerpts or a custom list of texts."""
     items: list[str] = list(texts or [])
     if ticker:
@@ -94,6 +134,23 @@ def batch_sentiment_analysis(ticker: str | None = None, texts: list[str] | None 
     }
     return {"ticker": ticker.upper() if ticker else None, "summary": summary, "items": scored}
 
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments for the MCP server."""
+    parser = argparse.ArgumentParser(description="Run FinSight RAG MCP Server.")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface to bind the MCP server (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8001,
+        help="Port to bind the MCP server (default: 8001).",
+    )
+    return parser.parse_args()
+
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http", stateless_http=True)
+    args = parse_args()
+    mcp.run(transport="streamable-http", stateless_http=True, host=args.host, port=args.port)
