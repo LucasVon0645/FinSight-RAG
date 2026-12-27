@@ -3,11 +3,14 @@ import os
 import shutil
 import uuid
 
+from pathlib import Path
+import pandas as pd
+
 import gradio as gr
 import httpx
 
 from finsight_rag.logging_config import configure_logging, logger
-from finsight_rag.utils import get_local_pdfs_dir, get_pdf_path, list_local_pdfs
+from finsight_rag.utils import get_local_pdfs_dir, get_pdf_path, list_local_pdfs, resolve_project_path
 
 configure_logging()
 
@@ -16,6 +19,25 @@ PDF_DIR = get_local_pdfs_dir()
 
 CHAT_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
 READ_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+
+ARTIFACTS_ROOT = Path(resolve_project_path("artifacts")).resolve()
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+def split_artifacts(artifacts: list[dict] | None) -> tuple[list[str], list[str], pd.DataFrame | None]:
+    """Split artifacts into images, files, and a preview of the first CSV if present."""
+    images, files, df_preview = [], [], None
+    for art in artifacts or []:
+        rel = (art.get("url") or f"{art.get('artifact_id', '')}/{art.get('filename', '')}").lstrip("/")
+        path = (ARTIFACTS_ROOT / rel).resolve()
+        if not path.is_relative_to(ARTIFACTS_ROOT) or not path.is_file():
+            continue
+        p = str(path)
+        files.append(p)
+        if path.suffix.lower() in IMAGE_EXTS:
+            images.append(p)
+        elif df_preview is None and path.suffix.lower() == ".csv":
+            df_preview = pd.read_csv(path).head(20)
+    return images, files, df_preview
 
 
 def render_assistant_message(answer: str, sources: str = "") -> str:
@@ -148,11 +170,6 @@ async def call_agent_api(message: str, history: list[dict] | None, chat_id: str)
     debug_data = data.get("debug") or {}
     debug_text = format_debug_markdown(chat_id, debug_data)
 
-    updated_history = history + [
-        {"role": "user", "content": clean_message},
-        {"role": "assistant", "content": render_assistant_message(answer, sources)},
-    ]
-
     choices, _ = await _build_chat_choices(limit=5)
     updated_dropdown = gr.Dropdown(choices=choices, value=chat_id)
 
@@ -161,15 +178,23 @@ async def call_agent_api(message: str, history: list[dict] | None, chat_id: str)
         chat_id,
         debug_data.get("route_mode", "unknown"),
     )
-    return "", updated_history, debug_text, chat_id, updated_dropdown
-
+    
+    
+    images, files, df_preview = split_artifacts(data.get("artifacts"))
+    img_msgs = [{"role": "assistant", "content": gr.Image(img)} for img in images]
+    updated_history = history + [
+        {"role": "user", "content": clean_message},
+        {"role": "assistant", "content": render_assistant_message(answer, sources)},
+        *img_msgs,
+    ]
+    return "", updated_history, debug_text, chat_id, updated_dropdown, files or None, df_preview
 
 async def reset_conversation():
     """Start a new chat session while keeping previous checkpoints intact."""
     new_chat_id = str(uuid.uuid4())
     choices, _ = await _build_chat_choices(limit=5)
     updated_dropdown = gr.Dropdown(choices=choices, value=None)
-    return [], "—", new_chat_id, updated_dropdown
+    return [], "—", new_chat_id, updated_dropdown, None, None
 
 
 def refresh_pdf_list(dropdown_value=None):
@@ -217,6 +242,10 @@ with gr.Blocks(title="FinSight RAG Chat") as finsight_app:
             with gr.Accordion("Debug info", open=False):
                 debug_box = gr.Markdown("—")
 
+            with gr.Accordion("Artifacts", open=True):
+                artifact_files_out = gr.File(label="Artifacts", file_count="multiple")
+                csv_preview_df = gr.Dataframe(label="CSV preview", interactive=False)
+
             with gr.Accordion("PDF Management", open=False):
                 gr.Markdown("### PDF Manager")
                 pdf_upload = gr.File(
@@ -257,21 +286,29 @@ with gr.Blocks(title="FinSight RAG Chat") as finsight_app:
         outputs=[chatbot, debug_box, chat_state],
     )
 
-    send.click(
-        call_agent_api,
-        inputs=[msg, chatbot, chat_state],
-        outputs=[msg, chatbot, debug_box, chat_state, recent_chats_dd],
-    )
-    msg.submit(
-        call_agent_api,
-        inputs=[msg, chatbot, chat_state],
-        outputs=[msg, chatbot, debug_box, chat_state, recent_chats_dd],
-    )
+    chat_outputs = [
+        msg,
+        chatbot,
+        debug_box,
+        chat_state,
+        recent_chats_dd,
+        artifact_files_out,
+        csv_preview_df,
+    ]
+    send.click(call_agent_api, inputs=[msg, chatbot, chat_state], outputs=chat_outputs)
+    msg.submit(call_agent_api, inputs=[msg, chatbot, chat_state], outputs=chat_outputs)
 
     clear.click(
         reset_conversation,
         inputs=None,
-        outputs=[chatbot, debug_box, chat_state, recent_chats_dd],
+        outputs=[
+            chatbot,
+            debug_box,
+            chat_state,
+            recent_chats_dd,
+            artifact_files_out,
+            csv_preview_df,
+        ],
     )
 
     ingest_btn.click(
@@ -294,4 +331,4 @@ with gr.Blocks(title="FinSight RAG Chat") as finsight_app:
 
 
 if __name__ == "__main__":
-    finsight_app.launch(share=False)
+    finsight_app.launch(share=False, allowed_paths=[str(ARTIFACTS_ROOT)])
