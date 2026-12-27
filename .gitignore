@@ -6,3 +6,5 @@ hf_api_key
 /models/
 *.log
 .env
+sandbox_runs
+artifacts

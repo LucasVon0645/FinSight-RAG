@@ -63,13 +63,15 @@ async def chat_endpoint(request: Request, chat_request: ChatRequest):
 
     answer = output.get("answer", "")
     sources = output.get("sources", "")
-    debug_info = {"route_mode": output.get("route_mode", "unknown")}
+    artifacts = output.get("artifacts", [])
+    debug_info = {"route_mode": output.get("route_mode", "unknown"), "agent_state": output}
 
     return ChatResponse(
         chat_id=chat_id,
         answer=answer,
         debug=debug_info,
         sources=sources,
+        artifacts=artifacts
     )
 
 
