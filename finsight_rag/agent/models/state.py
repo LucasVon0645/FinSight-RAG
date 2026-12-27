@@ -16,6 +16,8 @@ class State(TypedDict, total=False):
     route_mode: RouteModeType
     route_reasoning: str
     answer: str
+    # Generated Artifacts
+    artifacts: List[dict]
     # multi-hop
     hop: int
     max_hops: int

@@ -48,7 +48,7 @@ async def get_langchain_tools(mcp_client) -> list[StructuredTool]:
         lc_tool = StructuredTool(
             name=tool["name"],
             description=tool["description"] or "",
-            args_schema=tool["input_schema"],  # O LangChain/Gemini aceita o dict JSON Schema direto
+            args_schema=tool["input_schema"],
         )
         lc_tools.append(lc_tool)
 

@@ -4,13 +4,17 @@ from importlib import resources as impresources
 from pathlib import Path
 from typing import Any, Annotated
 from pydantic import Field
+import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 from finsight_rag import config
 from finsight_rag.sentiment.sentiment_analysis_service import SentimentAnalysisService
+from finsight_rag.artifacts.artifacts_service import ArtifactsService
 from finsight_rag.utils import resolve_project_path, load_yaml
 
 mcp = MCPServer("finsight-mcp-server", description="FinSight RAG MCP Server for Financial Sentiment Analysis and Company Financials")
+
+artifacts_service = ArtifactsService()
 
 sentiment_cfg_path = impresources.files(config).joinpath("sentiment_analyser_config.yaml")
 sentiment_cfg = load_yaml(sentiment_cfg_path)
@@ -36,10 +40,24 @@ def _score_sentiment_batch(texts: list[str]) -> list[dict[str, Any]]:
         results.append({"text": text, "label": sentiment_result.get("label"), "score": sentiment_result.get("score")})
     return results
 
+def _infer_schema(df: pd.DataFrame) -> dict[str, str]:
+    """Map pandas dtypes to compact logical types for the LLM."""
+    schema: dict[str, str] = {}
+    for col, dtype in df.dtypes.items():
+        if pd.api.types.is_numeric_dtype(dtype):
+            schema[col] = "number"
+        else:
+            schema[col] = "string"
+    return schema
 
-@mcp.tool()
 def list_available_tickers() -> dict[str, str]:
-    """List all available stock ticker symbols available in the knowledge base. A dictionary of tickers and company names is returned. Use this tool to discover valid tickers."""
+    """
+    Return a {ticker: company_name} map of valid tickers in the dataset.
+
+    Use this first whenever the user mentions a company name without a ticker
+    (e.g., "Apple" -> "AAPL") or asks which tickers exist. Do not call this if
+    valid tickers are already known from the conversation or prior tool output.
+    """
     data = _load_data()
 
     tickers = {ticker: info["name"] for ticker, info in data["companies"].items()}
@@ -48,18 +66,25 @@ def list_available_tickers() -> dict[str, str]:
 
 
 @mcp.tool()
-def get_company_financials(ticker: Annotated[
+def get_company_financials(
+    ticker: Annotated[
         str,
-        Field(description="Stock ticker symbol, such as 'AAPL' or 'PETR4'."),
+        Field(description="Valid ticker symbol (e.g., 'AAPL', 'PETR4'). Call list_available_tickers first if unsure."),
     ],
     period: Annotated[
         str | None,
         Field(
             default=None,
-            description="Optional reporting period in 'YYYY-QN' format (e.g., '2025-Q1').",
+            description="Optional single quarter in 'YYYY-QN' format (e.g., '2025-Q1'). Omit to return all available periods as JSON.",
         ),
-    ] = None,) -> dict[str, Any]:
-    """Fetch simulated financial metrics for a company ticker and optional period (e.g., '2025-Q1')."""
+    ] = None,
+) -> dict[str, Any]:
+    """Fetch JSON financial metrics for one company (single quarter or all periods).
+
+    Use for quick point lookups or short text answers. For plots, multi-period
+    trends, CSV downloads, or pandas/matplotlib analysis via `run_code`, prefer
+    `export_financials_csv` instead.
+    """
     data = _load_data()
     company = data["companies"].get(ticker.upper())
     if not company:
@@ -76,14 +101,21 @@ def get_company_financials(ticker: Annotated[
 
 
 @mcp.tool()
-def compare_companies(tickers: Annotated[
+def compare_companies(
+    tickers: Annotated[
         list[str],
-        Field(description="List of stock ticker symbols to compare, such as ['AAPL', 'GOOGL', 'MSFT']."),
-    ], period: Annotated[
+        Field(min_length=1, description="Ticker symbols to compare in a single quarter (e.g., ['AAPL', 'MSFT'])."),
+    ],
+    period: Annotated[
         str,
-        Field(description="Reporting period in 'YYYY-QN' format (e.g., '2025-Q1')."),
-    ] = "2025-Q1") -> dict[str, Any]:
-    """Compare simulated financial metrics across multiple company tickers for a given period."""
+        Field(description="Single reporting period in 'YYYY-QN' format for the snapshot (default: '2025-Q1')."),
+    ] = "2025-Q1",
+) -> dict[str, Any]:
+    """Compare a single-period JSON snapshot of metrics across multiple tickers.
+
+    Does NOT return time-series histories across quarters. For multi-quarter
+    comparisons, ratios, or charts, call `export_financials_csv` and then `run_code`.
+    """
     data = _load_data()
     comparison = []
     for t in tickers:
@@ -102,20 +134,28 @@ def compare_companies(tickers: Annotated[
 
 
 @mcp.tool()
-def batch_sentiment_analysis(ticker: Annotated[
+@mcp.tool()
+def batch_sentiment_analysis(
+    ticker: Annotated[
         str | None,
         Field(
             default=None,
-            description="Stock ticker symbol for sentiment analysis, such as 'AAPL' or 'PETR4'.",
+            description="Optional ticker to pull stored excerpts from (e.g., 'AAPL', 'PETR4').",
         ),
-    ], texts: Annotated[
+    ],
+    texts: Annotated[
         list[str] | None,
         Field(
             default=None,
-            description="List of custom texts for sentiment analysis.",
+            description="Optional custom texts to score. Provide `ticker`, `texts`, or both.",
         ),
-    ] = None) -> dict[str, Any]:
-    """Run batch financial sentiment analysis on company excerpts or a custom list of texts."""
+    ] = None,
+) -> dict[str, Any]:
+    """Score sentiment (positive/neutral/negative) on stored excerpts or custom texts.
+
+    Use only for qualitative/text sentiment questions, not for revenue, EBITDA,
+    leverage metrics, or numeric plotting.
+    """
     items: list[str] = list(texts or [])
     if ticker:
         company = _load_data()["companies"].get(ticker.upper())
@@ -133,6 +173,61 @@ def batch_sentiment_analysis(ticker: Annotated[
         "total": len(scored),
     }
     return {"ticker": ticker.upper() if ticker else None, "summary": summary, "items": scored}
+
+
+@mcp.tool()
+def export_financials_csv(
+    tickers: Annotated[
+        list[str],
+        Field(
+            min_length=1,
+            description="Non-empty list of tickers to export across all available periods (e.g., ['AAPL']).",
+        ),
+    ],
+) -> dict[str, Any]:
+    """Export all available periods of financial rows into a CSV artifact for `run_code`.
+
+    Preferred tool whenever the user asks for charts/plots, time-series filtering
+    (e.g., 2024-Q3 to 2025-Q1), aggregations, or downloadable tables. Returns
+    `artifact_id` (pass this to `run_code` reading `data.csv`), `schema`, and
+    `row_count`; does not filter periods server-side, so filter dates inside `run_code`.
+    """
+    
+    data = _load_data()["companies"]
+    artifact_id, run_dir = artifacts_service.create_run_dir()
+    csv_path = run_dir / "data.csv"
+    
+    rows: list[dict[str, Any]] = []
+    for raw_ticker in tickers:
+        ticker = raw_ticker.upper()
+        company = data.get(ticker)
+        if not company:
+            continue
+        for period, metrics in company["periods"].items():
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "company": company["name"],
+                    "sector": company["sector"],
+                    "period": period,
+                    **metrics,
+                }
+            )
+
+    if not rows:
+        return {"error": "No matching tickers found for export."}
+    
+    df = pd.DataFrame(rows)
+    df.to_csv(csv_path, index=False)
+    
+    return {
+        "artifact_id": artifact_id,
+        "filename": "data.csv",
+        "url": str(csv_path),
+        "schema": _infer_schema(df),
+        "row_count": len(df),
+    }
+
 
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for the MCP server."""

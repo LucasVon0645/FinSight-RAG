@@ -39,7 +39,7 @@ def build_hf_local_text_gen_llm(
 def build_gemini_chat_llm(
     model_id: str = "gemini-2.5-flash",
     temperature: float = 0.0,
-    max_new_tokens: int = 400,
+    max_new_tokens: int = 2048,
 ):
     """
     Returns a LangChain ChatModel compatible with LCEL pipes.

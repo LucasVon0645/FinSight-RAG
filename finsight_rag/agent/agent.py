@@ -1,10 +1,12 @@
 import os
+import json
 from typing import List
 from datetime import datetime
 from contextlib import asynccontextmanager
 import asyncio
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langgraph.graph import END, StateGraph
 from langgraph.types import Overwrite
@@ -20,6 +22,9 @@ from finsight_rag.logging_config import logger, query_preview
 from finsight_rag.rag.rag_service import RAGService
 from finsight_rag.vector_store.vector_store_wrapper import VectorStoreWrapper
 from finsight_rag.mcp.client import FinSightMCPClient
+from finsight_rag.artifacts.artifacts_service import ArtifactsService
+from finsight_rag.sandbox.local_sandbox import LocalSandboxExecutor
+from finsight_rag.agent.tools.run_code import build_run_code_tool
 
 from finsight_rag.agent.utils import extract_text_content
 
@@ -37,7 +42,10 @@ vector_store_retriever = vector_store_wrapper.get_retriever()
 
 rag_service = RAGService(vector_store_retriever, llm)
 
-mcp_client = FinSightMCPClient(os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001"))
+mcp_client = FinSightMCPClient(os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp"))
+
+artifacts_service = ArtifactsService()  # Initialize the ArtifactsService instance
+sandbox_executor = LocalSandboxExecutor(artifacts_service)  # Initialize the LocalSandboxExecutor with the ArtifactsService instance
 
 router_prompt_template = PromptTemplate("router.yaml")
 general_prompt_template = PromptTemplate("general.yaml")
@@ -300,7 +308,18 @@ def final_multihop_rag_node(state: State) -> State:
         "messages": [AIMessage(content=answer)]
     }
 
-async def _run_single_tool(tool_call: dict, query: str, step: int) -> ToolMessage:
+def _normalize_tool_content(tool_result: object) -> str:
+    if isinstance(tool_result, str):
+        return tool_result
+    return json.dumps(tool_result, ensure_ascii=False, default=str)
+
+
+async def _run_single_tool(
+    tool_call: dict,
+    query: str,
+    step: int,
+    local_tools_by_name: dict[str, BaseTool],
+) -> ToolMessage:
     tool_name = tool_call["name"]
     arguments = tool_call.get("args", {})
     tool_call_id = tool_call["id"]
@@ -314,79 +333,121 @@ async def _run_single_tool(tool_call: dict, query: str, step: int) -> ToolMessag
         tool_call_id,
     )
 
-    tool_result = await mcp_client.call_tool(tool_name, arguments)
+    if tool_name in local_tools_by_name:
+        tool_result = await local_tools_by_name[tool_name].ainvoke(arguments)
+    else:
+        tool_result = await mcp_client.call_tool(tool_name, arguments)
+
+    content = _normalize_tool_content(tool_result)
 
     logger.info(
-        "mcp_tools_node step={} tool_call={} result={} query={} id={}",
+        "mcp_tools_node step={} tool_call={} result_len={} query={} id={}",
         step,
         tool_name,
-        tool_result,
+        len(content),
         query_preview(query),
         tool_call_id,
     )
 
     return ToolMessage(
-        content=tool_result,
+        content=content,
         tool_call_id=tool_call_id,
     )
 
+
 async def mcp_tools_node(state: State) -> State:
-    """Handle queries that require the use of MCP tools for information retrieval and analysis."""
+    """Handle queries that require MCP tools for data export and local sandbox analysis."""
     q = (state.get("query") or "").strip()
     recent_history = format_chat_history(get_recent_history(state, max_messages=6))
-    available_tools = await get_langchain_tools(mcp_client)
+
+    run_code_tool = build_run_code_tool(sandbox_executor)
+    local_tools_by_name = {run_code_tool.name: run_code_tool}
+
+    mcp_tools = await get_langchain_tools(mcp_client)
     
-    used_tools = set()
-    max_steps = 4
+    logger.info(
+                "tool_list found {} mcp tools and {} local tools for query={}",
+                len(mcp_tools),
+                len(local_tools_by_name),
+                query_preview(q),
+            )
+    
+    available_tools = [*mcp_tools, run_code_tool]
+
+    used_tools: set[str] = set()
+    collected_artifacts: list[dict] = []
+    max_steps = 6
     final_answer = ""
-    
+
     prompt = (
-        "You are a financial analysis assistant with access to MCP tools.\n"
-        "Use the MCP tools when needed to fetch structured company metrics, "
-        "compare companies, or run batch sentiment analysis to answer the user's current query.\n"
-        "Once you have enough information, write a short, clear, "
-        "helpful response in the same language as the user's question.\n\n"
-        "If necessary, use the conversation history to understand the context of the user's query.\n\n"
+        "You are a financial analysis assistant with access to MCP data tools "
+        "and a local `run_code` sandbox tool.\n"
+        "When you need calculations, aggregations, comparisons, or charts or plots on tabular data, "
+        "first export the dataset via MCP to get an `artifact_id`, then call `run_code` "
+        "reading `data.csv`.\n"
+        "For plots, date-range trends, or multi-step math: call export_financials_csv once "
+        "(skipping get_company_financials unless needed for validation), then call run_code with the returned "
+        "artifact_id to filter periods and generate the chart."
+        "Once you have enough information, write a short, clear, helpful response "
+        "in the same language as the user's question.\n\n"
         f"Conversation history:\n{recent_history}\n\n"
         f"Current user query:\n{q}\n\n"
     )
 
-    llm_with_tools = llm.bind_tools(available_tools)            
-    messages = [
-        HumanMessage(content=prompt),
-    ]
+    llm_with_tools = llm.bind_tools(available_tools)
+    messages = [HumanMessage(content=prompt)]
 
-    for step in range(1, max_steps + 1):        
-        response = llm_with_tools.invoke(messages)
-        
+    for step in range(1, max_steps + 1):
+        response = await llm_with_tools.ainvoke(messages)
         messages.append(response)
-        
+
         if response.tool_calls is None or len(response.tool_calls) == 0:
             final_answer = extract_text_content(response.content).strip()
             break
-        
+
         for tool_call in response.tool_calls:
             used_tools.add(tool_call["name"])
 
         tool_messages = await asyncio.gather(
             *[
-                _run_single_tool(tool_call, q, step)
+                _run_single_tool(tool_call, q, step, local_tools_by_name)
                 for tool_call in response.tool_calls
             ]
         )
         messages.extend(tool_messages)
-    
-    if final_answer == "" and step == max_steps:
-        final_answer = "I have reached the maximum number of steps and could not find a conclusive answer. Please refine your query or ask a more specific question."
-            
-    sources_txt = "FinSight RAG MCP tools: " + " ".join([tool for tool in used_tools])
 
-    return {
+        for tm in tool_messages:
+            try:
+                parsed = json.loads(tm.content)
+                if isinstance(parsed, dict) and parsed.get("output_artifacts"):
+                    output_artifacts = parsed["output_artifacts"]
+                    logger.info(
+                        "mcp_tools_node step={} tool_call={} found {} output_artifacts",
+                        step,
+                        tm.tool_call_id,
+                        len(output_artifacts)
+                    )
+                    collected_artifacts.extend(parsed["output_artifacts"])
+            except (TypeError, ValueError):
+                pass
+
+    if final_answer == "":
+        final_answer = (
+            "I have reached the maximum number of steps and could not find a "
+            "conclusive answer. Please refine your query or ask a more specific question."
+        )
+
+    sources_txt = "FinSight RAG tools: " + " ".join(sorted(used_tools))
+
+    result_state: State = {
         "answer": final_answer,
         "sources": sources_txt,
         "messages": [AIMessage(content=final_answer)],
         "done": True,
     }
+    if collected_artifacts:
+        result_state["artifacts"] = collected_artifacts
+    return result_state
 
 g = StateGraph(State)
 
@@ -442,7 +503,7 @@ async def invoke_agent(app, query: str, thread_id: str) -> State:
         }
         return await app.ainvoke(payload, config=config)
     except Exception as e:
-        print(f"Error occurred while invoking agent: {e}")
+        print(f"Error occurred while invoking agent: {e}, traceback: {e.__traceback__}")
         raise
 
 async def list_recent_threads(
